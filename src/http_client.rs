@@ -1,5 +1,4 @@
 use crate::{Error, failure, webhook_format::Encoded};
-use std::time::Duration;
 
 pub(crate) fn send(url: &str, encoded: &Encoded) -> Result<(), Error> {
     let uri: ureq::http::Uri = url.parse().map_err(|_| failure("invalid webhook URL"))?;
@@ -25,7 +24,7 @@ pub(crate) fn send(url: &str, encoded: &Encoded) -> Result<(), Error> {
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(3)))
+        .timeout_global(Some(encoded.timeout))
         .build()
         .new_agent();
     let mut response = agent
@@ -36,7 +35,11 @@ pub(crate) fn send(url: &str, encoded: &Encoded) -> Result<(), Error> {
         .map_err(|_| failure("webhook delivery failed"))?;
     std::io::copy(&mut response.body_mut().as_reader(), &mut std::io::sink())
         .map_err(|_| failure("webhook delivery failed"))?;
-    if !response.status().is_success() {
+    if !response.status().is_success()
+        || encoded
+            .expected_status
+            .is_some_and(|expected| response.status().as_u16() != expected)
+    {
         return Err(failure("webhook rejected delivery"));
     }
     Ok(())

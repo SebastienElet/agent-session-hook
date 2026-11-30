@@ -1,4 +1,4 @@
-use super::{SessionEndArgs, Source, deliver};
+use super::{SessionEndArgs, Source};
 use crate::{Error, secrets::Credentials};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,8 +15,28 @@ fn args(source: Source, notification: Option<String>) -> SessionEndArgs {
         source,
         event: None,
         worktree: None,
+        exit_code: None,
         notification,
     }
+}
+
+fn deliver(
+    args: SessionEndArgs,
+    input: impl Read,
+    credentials: impl FnOnce() -> Result<Credentials, Error>,
+) -> Result<(), Error> {
+    let cache = tempfile::tempdir().map_err(|_| crate::failure("fixture failed"))?;
+    super::deliver(
+        args,
+        input,
+        &super::Routing {
+            bot: "routine".to_owned(),
+            herdr_pane: None,
+            herdr_workspace: None,
+            cache: cache.path().to_path_buf(),
+        },
+        credentials,
+    )
 }
 
 fn repository() -> std::io::Result<tempfile::TempDir> {
@@ -74,8 +94,34 @@ fn exchange(
     credentials: Credentials,
     status: &str,
 ) -> Result<(Result<(), Error>, Option<Received>), TestError> {
+    let cache = tempfile::tempdir()?;
+    exchange_routed(
+        listener,
+        args,
+        input,
+        credentials,
+        status,
+        super::Routing {
+            bot: "routine".into(),
+            herdr_pane: None,
+            herdr_workspace: None,
+            cache: cache.path().into(),
+        },
+    )
+}
+
+fn exchange_routed(
+    listener: &TcpListener,
+    args: SessionEndArgs,
+    input: Vec<u8>,
+    credentials: Credentials,
+    status: &str,
+    routing: super::Routing,
+) -> Result<(Result<(), Error>, Option<Received>), TestError> {
     listener.set_nonblocking(true)?;
-    let thread = std::thread::spawn(move || deliver(args, input.as_slice(), || Ok(credentials)));
+    let thread = std::thread::spawn(move || {
+        super::deliver(args, input.as_slice(), &routing, || Ok(credentials))
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let received = loop {
         match listener.accept() {
@@ -137,7 +183,11 @@ fn native_sources_and_herdr_post_only_git_root_event_and_time() -> TestResult {
             args,
             input.into_bytes(),
             credentials(&listener)?,
-            "204 No Content",
+            if matches!(source, Source::Codex) {
+                "200 OK"
+            } else {
+                "204 No Content"
+            },
         )?;
         result?;
         let (headers, body) = received.ok_or("webhook was not received")?;
@@ -153,10 +203,14 @@ fn native_sources_and_herdr_post_only_git_root_event_and_time() -> TestResult {
             timestamp >= before
                 && timestamp <= SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()
         );
-        assert_eq!(
-            body,
+        let expected = if matches!(source, Source::Codex) {
+            json!({"v":1,"bot":"routine","repo":repository.path().file_name().ok_or("missing name")?.to_str(),
+                "worktree":repository.path().canonicalize()?,"event":"turn_ended","time":timestamp,
+                "herdr_pane":null,"herdr_workspace":null,"session_id":null,"turn_id":null,"exit_code":null})
+        } else {
             json!({"worktree":repository.path().canonicalize()?,"event":event,"time":timestamp})
-        );
+        };
+        assert_eq!(body, expected);
     }
     Ok(())
 }
@@ -317,8 +371,8 @@ fn stalled_and_unavailable_http_fail_privately() -> TestResult {
             result.err().ok_or("stall accepted")?.to_string(),
             "session-end: webhook delivery failed"
         );
-        assert!(started.elapsed() >= Duration::from_millis(2500));
-        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(started.elapsed() >= Duration::from_millis(1800));
+        assert!(started.elapsed() < Duration::from_secs(3));
         let credentials = credentials(&listener)?;
         drop(listener);
         let result = deliver(
@@ -345,7 +399,7 @@ fn environment_proxies_do_not_receive_webhooks() -> TestResult {
             args(Source::Codex, Some(input)),
             Vec::new(),
             credentials(&listener)?,
-            "204 No Content",
+            "200 OK",
         )?;
         result?;
         assert!(received.is_some());
@@ -378,5 +432,256 @@ fn environment_proxies_do_not_receive_webhooks() -> TestResult {
         proxy.accept().err().ok_or("proxy received webhook")?.kind(),
         std::io::ErrorKind::WouldBlock
     );
+    Ok(())
+}
+
+#[test]
+fn codex_stop_posts_versioned_metadata_without_session_text() -> TestResult {
+    let repository = repository()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let input = json!({
+        "hook_event_name":"Stop", "cwd":repository.path(),
+        "session_id":"session-1", "turn_id":"turn-1",
+        "prompt":"private prompt", "last_assistant_message":"private session",
+        "tool_input":{"secret":"private input"}, "transcript_path":"/private/transcript"
+    });
+    let (result, received) = exchange(
+        &listener,
+        args(Source::Codex, None),
+        input.to_string().into_bytes(),
+        credentials(&listener)?,
+        "200 OK",
+    )?;
+    result?;
+    let (_, body) = received.ok_or("webhook was not received")?;
+    assert_eq!(body["event"], "turn_ended");
+    assert_eq!(body["v"], 1);
+    assert_eq!(body["bot"], "routine");
+    assert_eq!(body["session_id"], "session-1");
+    assert_eq!(body["turn_id"], "turn-1");
+    assert!(body["exit_code"].is_null());
+    assert!(body.to_string().len() <= 1024);
+    assert!(!body.to_string().contains("private session"));
+    assert!(!body.to_string().contains("private prompt"));
+    assert_eq!(body.as_object().ok_or("invalid payload")?.len(), 11);
+    Ok(())
+}
+
+#[test]
+fn codex_lifecycle_and_crashes_have_distinct_events() -> TestResult {
+    for (native, expected) in [
+        ("SessionEnd", "session_ended"),
+        ("PermissionRequest", "approval_requested"),
+    ] {
+        let repository = repository()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let input = json!({"hook_event_name":native,"cwd":repository.path()});
+        let (result, received) = exchange(
+            &listener,
+            args(Source::Codex, None),
+            input.to_string().into_bytes(),
+            credentials(&listener)?,
+            "200 OK",
+        )?;
+        result?;
+        assert_eq!(
+            received.ok_or("missing lifecycle event")?.1["event"],
+            expected
+        );
+    }
+    let repository = repository()?;
+    for exit_code in [0, 1, 137] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut arguments = args(Source::Herdr, None);
+        arguments.event = Some("exited".into());
+        arguments.worktree = Some(repository.path().to_path_buf());
+        arguments.exit_code = Some(exit_code);
+        let (result, received) = exchange(
+            &listener,
+            arguments,
+            Vec::new(),
+            credentials(&listener)?,
+            "200 OK",
+        )?;
+        result?;
+        if exit_code == 0 {
+            assert!(received.is_none());
+        } else {
+            let body = received.ok_or("missing crash")?.1;
+            assert_eq!(body["event"], "crashed");
+            assert_eq!(body["exit_code"], exit_code);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_stops_do_not_resolve_credentials_or_send_again() -> TestResult {
+    let repository = repository()?;
+    let cache = tempfile::tempdir()?;
+    let routing = super::Routing {
+        bot: "routine".into(),
+        herdr_pane: Some("w85:p1".into()),
+        herdr_workspace: Some("w85".into()),
+        cache: cache.path().to_path_buf(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let input = json!({"hook_event_name":"Stop","cwd":repository.path(),"session_id":"session-1"})
+        .to_string();
+    let (result, received) = exchange_routed(
+        &listener,
+        args(Source::Codex, None),
+        input.clone().into_bytes(),
+        credentials(&listener)?,
+        "200 OK",
+        super::Routing {
+            bot: routing.bot.clone(),
+            herdr_pane: routing.herdr_pane.clone(),
+            herdr_workspace: routing.herdr_workspace.clone(),
+            cache: routing.cache.clone(),
+        },
+    )?;
+    result?;
+    let (_, body) = received.ok_or("missing first event")?;
+    assert_eq!(body["herdr_pane"], "w85:p1");
+    assert_eq!(body["herdr_workspace"], "w85");
+    super::deliver(
+        args(Source::Codex, Some(input)),
+        std::io::empty(),
+        &routing,
+        || Err(crate::failure("duplicate resolved credentials")),
+    )?;
+    listener.set_nonblocking(true)?;
+    assert!(listener.accept().is_err());
+    Ok(())
+}
+
+#[test]
+fn codex_requires_run_started_status_and_a_two_second_timeout() -> TestResult {
+    let repository = repository()?;
+    let input = json!({"hook_event_name":"Stop","cwd":repository.path()}).to_string();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let (result, _) = exchange(
+        &listener,
+        args(Source::Codex, Some(input.clone())),
+        Vec::new(),
+        credentials(&listener)?,
+        "204 No Content",
+    )?;
+    assert!(result.is_err(), "only HTTP 200 starts a bot run");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let started = std::time::Instant::now();
+    let (result, _) = exchange(
+        &listener,
+        args(Source::Codex, Some(input)),
+        Vec::new(),
+        credentials(&listener)?,
+        "silent",
+    )?;
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    Ok(())
+}
+
+#[test]
+fn failed_requests_can_be_attempted_again_and_crashes_always_send() -> TestResult {
+    let repository = repository()?;
+    let cache = tempfile::tempdir()?;
+    for (event, status, expected_success, expected_request) in [
+        ("Stop", "401 Unauthorized", false, true),
+        ("Stop", "200 OK", true, true),
+        ("Stop", "200 OK", true, false),
+        ("SessionEnd", "200 OK", true, true),
+        ("PermissionRequest", "200 OK", true, true),
+        ("crashed", "200 OK", true, true),
+        ("crashed", "200 OK", true, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let routing = super::Routing {
+            bot: "routine".into(),
+            herdr_pane: None,
+            herdr_workspace: None,
+            cache: cache.path().into(),
+        };
+        let mut arguments = args(Source::Codex, None);
+        if event == "crashed" {
+            arguments.source = Source::Herdr;
+            arguments.event = Some("exited".into());
+            arguments.worktree = Some(repository.path().into());
+            arguments.exit_code = Some(137);
+        }
+        let input =
+            json!({"hook_event_name":event,"cwd":repository.path(),"session_id":"session-1"})
+                .to_string()
+                .into_bytes();
+        let (result, received) = exchange_routed(
+            &listener,
+            arguments,
+            input,
+            credentials(&listener)?,
+            status,
+            routing,
+        )?;
+        assert_eq!(result.is_ok(), expected_success, "{event}");
+        assert_eq!(received.is_some(), expected_request, "{event}");
+    }
+    Ok(())
+}
+
+#[test]
+fn large_payloads_and_invalid_cache_do_not_send_or_leak() -> TestResult {
+    let repository = repository()?;
+    let cache = tempfile::tempdir()?;
+    let invalid_cache = cache.path().join("file");
+    std::fs::write(&invalid_cache, "fixture")?;
+    let long_worktree = repository
+        .path()
+        .join("r".repeat(200))
+        .join("r".repeat(200))
+        .join("r".repeat(200))
+        .join("r".repeat(200));
+    std::fs::create_dir_all(long_worktree.join(".git"))?;
+    for (session_id, cache, worktree, expected_error) in [
+        (
+            "private".repeat(200),
+            cache.path(),
+            repository.path(),
+            "session-end: invalid session metadata",
+        ),
+        (
+            "session-1".into(),
+            invalid_cache.as_path(),
+            repository.path(),
+            "session-end: debounce cache is unavailable",
+        ),
+        (
+            "s".repeat(128),
+            cache.path(),
+            long_worktree.as_path(),
+            "session-end: webhook payload is too large",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let input = json!({"hook_event_name":"Stop","cwd":worktree,"session_id":session_id});
+        let routing = super::Routing {
+            bot: "routine".into(),
+            herdr_pane: None,
+            herdr_workspace: None,
+            cache: cache.into(),
+        };
+        let (result, received) = exchange_routed(
+            &listener,
+            args(Source::Codex, None),
+            input.to_string().into_bytes(),
+            credentials(&listener)?,
+            "200 OK",
+            routing,
+        )?;
+        assert!(received.is_none());
+        assert_eq!(
+            result.err().ok_or("invalid request accepted")?.to_string(),
+            expected_error
+        );
+    }
     Ok(())
 }
