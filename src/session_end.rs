@@ -91,7 +91,7 @@ fn deliver(
     };
     let pending = match &payload {
         Payload::Session(session) if session.event != "crashed" => {
-            let Some(pending) = crate::debounce::acquire(&routing.cache, session)? else {
+            let Some(pending) = crate::debounce::pending(&routing.cache, session)? else {
                 return Ok(());
             };
             Some(pending)
@@ -167,7 +167,6 @@ fn payload(
                 (Source::Codex, Some("Stop"), None)
                 | (Source::Codex, None, Some("agent-turn-complete")) => "turn_ended",
                 (Source::Codex, Some("SessionEnd"), None) => "session_ended",
-                (Source::Codex, Some("PermissionRequest"), None) => "approval_requested",
                 (Source::Claude, Some("Stop"), None) => "Stop",
                 (Source::Claude, Some("Notification"), None) => "Notification",
                 _ => return Err(failure("unsupported hook event")),

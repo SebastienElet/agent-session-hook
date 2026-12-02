@@ -469,27 +469,21 @@ fn codex_stop_posts_versioned_metadata_without_session_text() -> TestResult {
 
 #[test]
 fn codex_lifecycle_and_crashes_have_distinct_events() -> TestResult {
-    for (native, expected) in [
-        ("SessionEnd", "session_ended"),
-        ("PermissionRequest", "approval_requested"),
-    ] {
-        let repository = repository()?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let input = json!({"hook_event_name":native,"cwd":repository.path()});
-        let (result, received) = exchange(
-            &listener,
-            args(Source::Codex, None),
-            input.to_string().into_bytes(),
-            credentials(&listener)?,
-            "200 OK",
-        )?;
-        result?;
-        assert_eq!(
-            received.ok_or("missing lifecycle event")?.1["event"],
-            expected
-        );
-    }
     let repository = repository()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let input = json!({"hook_event_name":"SessionEnd","cwd":repository.path()});
+    let (result, received) = exchange(
+        &listener,
+        args(Source::Codex, None),
+        input.to_string().into_bytes(),
+        credentials(&listener)?,
+        "200 OK",
+    )?;
+    result?;
+    assert_eq!(
+        received.ok_or("missing lifecycle event")?.1["event"],
+        "session_ended"
+    );
     for exit_code in [0, 1, 137] {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let mut arguments = args(Source::Herdr, None);
@@ -587,12 +581,13 @@ fn codex_requires_run_started_status_and_a_two_second_timeout() -> TestResult {
 fn failed_requests_can_be_attempted_again_and_crashes_always_send() -> TestResult {
     let repository = repository()?;
     let cache = tempfile::tempdir()?;
+    let unavailable_cache = cache.path().join("file");
+    std::fs::write(&unavailable_cache, "fixture")?;
     for (event, status, expected_success, expected_request) in [
         ("Stop", "401 Unauthorized", false, true),
         ("Stop", "200 OK", true, true),
         ("Stop", "200 OK", true, false),
         ("SessionEnd", "200 OK", true, true),
-        ("PermissionRequest", "200 OK", true, true),
         ("crashed", "200 OK", true, true),
         ("crashed", "200 OK", true, true),
     ] {
@@ -601,7 +596,11 @@ fn failed_requests_can_be_attempted_again_and_crashes_always_send() -> TestResul
             bot: "routine".into(),
             herdr_pane: None,
             herdr_workspace: None,
-            cache: cache.path().into(),
+            cache: if event == "crashed" {
+                unavailable_cache.clone()
+            } else {
+                cache.path().into()
+            },
         };
         let mut arguments = args(Source::Codex, None);
         if event == "crashed" {
@@ -682,6 +681,44 @@ fn large_payloads_and_invalid_cache_do_not_send_or_leak() -> TestResult {
             result.err().ok_or("invalid request accepted")?.to_string(),
             expected_error
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn successive_turns_send_once_each_within_the_same_session() -> TestResult {
+    let repository = repository()?;
+    let cache = tempfile::tempdir()?;
+    for (turn_id, expected_request) in [
+        ("turn-1", true),
+        ("turn-1", false),
+        ("turn-2", true),
+        ("turn-2", false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let input = json!({
+            "hook_event_name":"Stop", "cwd":repository.path(),
+            "session_id":"session-1", "turn_id":turn_id,
+        });
+        let routing = super::Routing {
+            bot: "routine".into(),
+            herdr_pane: None,
+            herdr_workspace: None,
+            cache: cache.path().into(),
+        };
+        let (result, received) = exchange_routed(
+            &listener,
+            args(Source::Codex, None),
+            input.to_string().into_bytes(),
+            credentials(&listener)?,
+            "200 OK",
+            routing,
+        )?;
+        result?;
+        assert_eq!(received.is_some(), expected_request, "{turn_id}");
+        if let Some((_, body)) = received {
+            assert_eq!(body["turn_id"], turn_id);
+        }
     }
     Ok(())
 }

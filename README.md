@@ -1,7 +1,7 @@
 # agent-session-hook
 
-Wake the bot that launched a Codex session when a turn ends, approval is requested,
-the session closes, or Codex exits abnormally. Requires macOS Keychain credentials.
+Wake the bot that launched a Codex session when a turn ends, the session closes,
+or Codex exits abnormally. Requires macOS Keychain credentials.
 Existing Claude Code and legacy Herdr events remain supported. Ported from arnes
 commit `5621346`.
 
@@ -54,11 +54,6 @@ use an absolute path because a pane may have a minimal `PATH`:
       "command": "/Users/sebastien/.cargo/bin/agent-session-hook end --source codex",
       "async": true
     }]}],
-    "PermissionRequest": [{"hooks": [{
-      "type": "command",
-      "command": "/Users/sebastien/.cargo/bin/agent-session-hook end --source codex",
-      "async": true
-    }]}],
     "SessionEnd": [{"hooks": [{
       "type": "command",
       "command": "/Users/sebastien/.cargo/bin/agent-session-hook end --source codex",
@@ -70,8 +65,7 @@ use an absolute path because a pane may have a minimal `PATH`:
 
 Review and trust the new definitions through Codex `/hooks`; untrusted hooks are
 skipped. `Stop` covers both completion and questions ending a turn. It does not
-identify which occurred. `PermissionRequest` covers tool approvals when the launcher's
-approval policy permits them. `SessionEnd` covers orderly closure, not process kills.
+identify which occurred. `SessionEnd` covers orderly closure, not process kills.
 This asynchronous wiring targets interactive Codex. A one-shot `codex exec` can
 exit before an asynchronous `Stop` handler runs; for that launcher, use a synchronous
 `Stop` handler with `"timeout": 3` instead. Do not replace an existing `notify`
@@ -134,7 +128,6 @@ Codex hooks and `herdr --event exited --exit-code N` use payload v1:
 | Source | Event |
 | --- | --- |
 | Codex `Stop` or notify | `turn_ended` |
-| Codex `PermissionRequest` | `approval_requested` |
 | Codex `SessionEnd` | `session_ended` |
 | Herdr `exited`, status 1–255 | `crashed` |
 | Herdr `exited`, status 0 | No request |
@@ -162,15 +155,20 @@ Failures exit 1 with a generic stderr diagnostic; successful hooks emit nothing.
 Hook failures never use exit 2 or request another Codex turn.
 
 Successful v1 deliveries are debounced for 60 seconds by
-`(bot, session_id or worktree, event)` in `~/Library/Caches/agent-session-hook/`.
-A different turn in the same session and window is also suppressed. Crash events
-always bypass this cache. A per-key file lock prevents concurrent sends; contention
-fails immediately. Failed attempts do not advance the window. Cache errors fail
-explicitly; clearing this directory resets the debounce history. Cache files retain
-routing identifiers, paths and timestamps until removed; they contain no session
-text or credentials. Locks must stay in place while hooks are running.
-There is no delivery guarantee, retry queue or atomicity between HTTP success and
-cache publication: process death in that gap can allow a later duplicate.
+`(bot, session_id or worktree, event, turn_id when present)` in
+`~/Library/Caches/agent-session-hook/`. Repeated hooks for the same turn send once;
+two distinct turns in the same session each send. Without a turn ID, the key falls
+back to the bot, session ID or worktree, and event.
+
+Each cache entry contains only the last successful delivery's Unix timestamp,
+under a hashed filename, published through a temporary file then `rename`.
+Failed attempts do not advance the window. Crash events
+neither read nor write this cache. Cache errors fail explicitly; clearing the
+directory resets its history. Entries from the previous cache format are ignored.
+There is no inter-process lock or filename-collision detection: simultaneous
+invocations can send duplicates. There is no delivery guarantee or retry queue;
+a process stopping after the POST and before recording its timestamp can also
+allow a later duplicate.
 
 ## Existing Claude Code and Herdr callers
 
@@ -189,8 +187,8 @@ with events `Stop`, `Notification`, `done` or `exited`, no debounce, a three-sec
 delivery budget, and any 2xx status accepted.
 
 Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and
-`cargo test --locked`. Tests exercise Git discovery, event mapping, filesystem
-locking, local HTTP delivery and a substituted Keychain process. Actual bot
+`cargo test --locked`. Tests exercise Git discovery, event mapping, duplicate
+suppression, local HTTP delivery and a substituted Keychain process. Actual bot
 wakeups, Keychain provisioning and launcher deployment require deployment checks.
 
 BSD-2-Clause; see [LICENSE](LICENSE).
