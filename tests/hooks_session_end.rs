@@ -137,3 +137,78 @@ fn complete_stdin_input_is_parsed_without_waiting_for_eof() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn malformed_command_lines_exit_one_without_requesting_codex_continuation() -> TestResult {
+    let fixture = support::Fixture::new()?;
+    for arguments in [
+        vec!["end", "--source", "unknown"],
+        vec![
+            "end",
+            "--source",
+            "herdr",
+            "--event",
+            "exited",
+            "--exit-code",
+            "256",
+        ],
+        vec![
+            "end",
+            "--source",
+            "herdr",
+            "--event",
+            "exited",
+            "--exit-code",
+            "-1",
+        ],
+        vec!["end", "--source", "codex", "--unknown"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-session-hook"))
+            .args(arguments)
+            .env_clear()
+            .current_dir(fixture.repository())
+            .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_sources_ignore_unused_herdr_metadata() -> TestResult {
+    let fixture = support::Fixture::new()?;
+    fixture.write_home(
+        ".config/agent-session-hook/webhooks.toml",
+        "[webhooks.routine]\nsource='keychain'\nservice='fixture'\naccount='webhook'",
+    )?;
+    for (source, event) in [("claude", "Stop"), ("herdr", "done"), ("herdr", "exited")] {
+        let mut invocation = command(&fixture, source);
+        invocation
+            .env("AGENT_SESSION_HOOK_WEBHOOK", "routine")
+            .env("HERDR_PANE_ID", "x".repeat(129))
+            .env("HERDR_WORKSPACE_ID", "invalid\nmetadata");
+        if source == "claude" {
+            invocation.stdin(Stdio::piped());
+        } else {
+            invocation
+                .args(["--event", event, "--worktree"])
+                .arg(fixture.repository().join("missing"));
+        }
+        let mut child = invocation
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(json!({"hook_event_name":event,"cwd":fixture.repository().join("missing"),"session_id":{"ignored":"legacy"}}).to_string().as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr)?,
+            "session-end: worktree must be an existing absolute directory\n"
+        );
+    }
+    Ok(())
+}

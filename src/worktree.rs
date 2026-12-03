@@ -21,9 +21,50 @@ pub(crate) fn resolve(worktree: PathBuf) -> Result<PathBuf, Error> {
     Err(failure("cwd is not inside a Git worktree"))
 }
 
+pub(crate) fn repository_name(worktree: &std::path::Path) -> Result<String, Error> {
+    let marker = worktree.join(".git");
+    let mut repository = worktree.to_path_buf();
+    if marker.is_file() {
+        use std::io::Read;
+        let mut contents = String::new();
+        std::fs::File::open(marker)
+            .and_then(|file| file.take(4097).read_to_string(&mut contents))
+            .map_err(|_| failure("Git worktree marker is unavailable"))?;
+        let gitdir = contents
+            .trim()
+            .strip_prefix("gitdir: ")
+            .filter(|_| contents.len() <= 4096)
+            .ok_or_else(|| failure("invalid Git worktree marker"))?;
+        let gitdir = worktree
+            .join(gitdir)
+            .canonicalize()
+            .map_err(|_| failure("Git directory is unavailable"))?;
+        if !gitdir.is_dir() {
+            return Err(failure("invalid Git directory"));
+        }
+        if let Some(common) = gitdir
+            .parent()
+            .filter(|path| path.file_name().is_some_and(|name| name == "worktrees"))
+            .and_then(std::path::Path::parent)
+            .filter(|path| path.file_name().is_some_and(|name| name == ".git"))
+        {
+            repository = common
+                .parent()
+                .ok_or_else(|| failure("invalid Git directory"))?
+                .to_path_buf();
+        }
+    }
+    repository
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| failure("invalid repository name"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{repository_name, resolve};
     use std::process::Command;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -54,6 +95,15 @@ mod tests {
         let alias = temporary.path().join("alias");
         std::os::unix::fs::symlink(&nested, &alias)?;
         assert_eq!(resolve(alias)?, temporary.path().canonicalize()?);
+        assert_eq!(
+            repository_name(temporary.path())?,
+            temporary
+                .path()
+                .file_name()
+                .ok_or("missing name")?
+                .to_str()
+                .ok_or("invalid name")?
+        );
         Ok(())
     }
 
@@ -99,6 +149,12 @@ mod tests {
             let nested = root.join("nested");
             std::fs::create_dir(&nested)?;
             assert_eq!(resolve(nested)?, root.canonicalize()?);
+            let expected = if root.ends_with("child") {
+                "child"
+            } else {
+                "repository"
+            };
+            assert_eq!(repository_name(&root)?, expected);
         }
         Ok(())
     }
@@ -173,6 +229,24 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
+        Ok(())
+    }
+    #[test]
+    fn malformed_and_missing_gitdir_targets_fail_explicitly() -> TestResult {
+        let temporary = tempfile::tempdir()?;
+        for contents in [
+            "private invalid marker".to_owned(),
+            "gitdir: missing".to_owned(),
+            "x".repeat(4097),
+        ] {
+            std::fs::write(temporary.path().join(".git"), contents)?;
+            let error = repository_name(temporary.path())
+                .err()
+                .ok_or("marker accepted")?
+                .to_string();
+            assert!(error.starts_with("session-end:"));
+            assert!(!error.contains("private"));
+        }
         Ok(())
     }
 }

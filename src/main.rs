@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
+mod debounce;
 mod http_client;
 mod secrets;
 mod session_end;
@@ -35,7 +36,18 @@ fn failure(message: &'static str) -> Error {
 }
 
 fn main() -> ExitCode {
-    let Command::End(args) = Cli::parse().command;
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if error.exit_code() == 0 {
+                let _ = error.print();
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("{}", failure("invalid command arguments"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let Command::End(args) = cli.command;
     match session_end::run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
