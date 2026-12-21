@@ -16,7 +16,7 @@ pub(crate) fn send(url: &str, encoded: &Encoded) -> Result<(), Error> {
     }
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .build();
     let agent = ureq::Agent::config_builder()
