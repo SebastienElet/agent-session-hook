@@ -7,7 +7,7 @@ commit `5621346`.
 
 ## Install and configure
 
-From this checkout, with Rust 1.98.1 and a C toolchain for ring:
+From this checkout, with Rust 1.98.1 and a C toolchain for aws-lc-rs:
 
 ```sh
 cargo install --locked --path .
@@ -148,7 +148,7 @@ An oversized payload fails rather than truncating a path or identifier.
 Each request uses `Authorization: Bearer <token>` and `Content-Type: application/json`.
 HTTPS is required except for literal loopback HTTP (`127.0.0.1` or `[::1]`).
 Userinfo and fragments are rejected. Redirects, environment proxies and automatic
-retries are disabled. HTTP uses ureq, rustls, ring and bundled webpki roots.
+retries are disabled. HTTP uses ureq, rustls, aws-lc-rs and bundled webpki roots.
 Only HTTP 200 counts as a bot run started. Credential lookup and HTTP, including
 response-body reads, share a two-second delivery budget after input parsing.
 Failures exit 1 with a generic stderr diagnostic; successful hooks emit nothing.
