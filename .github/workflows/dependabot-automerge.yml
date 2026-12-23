@@ -11,4 +11,4 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: SebastienElet/dotfiles/.github/workflows/dependabot-automerge-reusable.yml@ba69f08a9a195bed5361663cf5c980a9cd107744 # main 2026-10-26
+    uses: SebastienElet/dotfiles/.github/workflows/dependabot-automerge-reusable.yml@c37fd94cf8ccd5836d71c38b9cf16cf67a18d0e7 # main 2026-10-28
